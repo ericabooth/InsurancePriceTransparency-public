@@ -13,10 +13,10 @@ Output: data/staging/<payer>_inventory.csv with columns
   file_type (in_network|allowed_amounts), description, location_url, toc_url
 
 Examples
-  python3 scripts/01_discover.py --config config/payers/bcbstx.json --route aso \
+  python3 01_discover.py --config config/payers/bcbstx.json --route aso \
       --max-employers 3 --out data/staging/bcbstx_inventory.csv
   # restrict to specific employers:
-  python3 scripts/01_discover.py --config config/payers/bcbstx.json --route aso \
+  python3 01_discover.py --config config/payers/bcbstx.json --route aso \
       --eins 201968466,472642179
 """
 from __future__ import annotations

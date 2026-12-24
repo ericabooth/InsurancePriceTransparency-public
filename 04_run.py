@@ -10,12 +10,12 @@ files from thousands of employers, so a TX-scoped inventory of hundreds of rows
 collapses to a few dozen UNIQUE files actually worth downloading.
 
 Example (real)
-  python3 scripts/04_run.py --inventory data/staging/bcbstx_fi_tx_inventory.csv \
+  python3 04_run.py --inventory data/staging/bcbstx_fi_tx_inventory.csv \
       --codes config/target_codes.csv --providers-filter config/npi_tx_xwalk.csv \
       --out-dir data/staging/bcbstx_fi --keep-raw
 
 Example (offline test against a local file path in the inventory)
-  python3 scripts/04_run.py --inventory /tmp/test_inv.csv --codes config/target_codes.csv \
+  python3 04_run.py --inventory /tmp/test_inv.csv --codes config/target_codes.csv \
       --out-dir /tmp/run_out
 """
 from __future__ import annotations

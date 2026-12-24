@@ -19,7 +19,7 @@ Handles all three provider-linkage patterns seen in the wild:
   (c) legacy external file  : provider_references[].location URL (warned; resolve separately)
 
 Example
-  python3 scripts/02_extract.py --in data/raw/sample_innetwork.json \
+  python3 02_extract.py --in data/raw/sample_innetwork.json \
       --codes config/target_codes.csv --providers-filter config/target_providers.csv \
       --out-rates data/staging/rates_long.csv --out-providers data/staging/providers.csv
 """

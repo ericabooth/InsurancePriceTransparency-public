@@ -14,7 +14,7 @@ We stream the CSV (csv.DictReader) and keep only the columns we need, so the
 (primary), with an optional widening to mailing state.
 
 Example
-  python3 scripts/00_build_tx_npi.py --nppes data/raw/npidata_pfile_20260501-20260531.csv \
+  python3 00_build_tx_npi.py --nppes data/raw/npidata_pfile_20260501-20260531.csv \
       --out config/npi_tx_xwalk.csv --define practice
 """
 from __future__ import annotations

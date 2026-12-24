@@ -6,7 +6,7 @@ pandas.to_stata (available everywhere); swap in pyreadstat.write_dta if you
 want richer value-label control. version=118 supports UTF-8 + long strings.
 
 Example
-  python3 scripts/03_to_dta.py --in data/staging/rates_long.csv \
+  python3 03_to_dta.py --in data/staging/rates_long.csv \
       --out data/dta/bcbstx_rates.dta
 """
 from __future__ import annotations
