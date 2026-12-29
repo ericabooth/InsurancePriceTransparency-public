@@ -1,41 +1,37 @@
 # Texas Insurance Price Transparency (TiC) Data Pipeline
 
-This repository contains tools and documentation for the automated discovery, extraction, and management of **Transparency in Coverage (TiC)** data for the state of Texas.
+These scripts find, download, and extract **Transparency in Coverage (TiC)** data for Texas. They turn multi-terabyte sets of machine-readable files (MRFs) from insurers into flat files that you can use for policy analysis in Stata.
 
-The project utilizes a **"Sieve-Based" Extraction Strategy** to convert multi-terabyte machine-readable files (MRFs) into manageable flat-file datasets suitable for policy analysis in Stata.
+## Overview
 
-## 🚀 Project Overview
+The CMS Transparency in Coverage Final Rule requires insurance carriers (BCBS, UHC, etc.) to publish monthly "Machine Readable Files" with negotiated rates for every procedure and provider. The files are often 100GB+ per JSON, too large for a standard workflow that downloads everything and then processes it.
 
-Insurance carriers (BCBS, UHC, etc.) are required by the CMS Transparency in Coverage Final Rule to publish monthly "Machine Readable Files" containing negotiated rates for every procedure and provider. Due to the massive scale of these files (often 100GB+ per JSON), standard download-and-process workflows are non-viable.
+The pipeline works in three steps:
+1. It finds the URLs for specific employers or plans from their EINs or from Table of Contents (TOC) indices.
+2. It downloads the files one at a time, reads each as a stream so that memory use stays low, and deletes it after extraction.
+3. It keeps only the CPT/HCPCS codes on a list that you supply. This filter is the "sieve" in the file descriptions below.
 
-This pipeline solves the "Big Data" problem by:
-1. **Automated Discovery:** Identifying specific employer/plan URLs using EINs or Table of Contents (TOC) indices.
-2. **Streaming Extraction:** Files are downloaded one at a time, read as a stream so that memory use stays low, and deleted after extraction.
-3. **Targeted Filtering:** Pulling data only for a specific "Menu" of CPT/HCPCS codes.
+## Research uses
 
-## 💡 Value & Research Impact
+Previous work, such as the [Texas 2036 Hospital Pricing Tool](https://texas2036.shinyapps.io/hospital-pricing/), has mapped hospital-side charge data. This pipeline adds the insurer-side negotiated rates, so you can study both sides of the market. Because it filters the files as it reads them, researchers can analyze data that technical and infrastructure limits had made inaccessible.
 
-This project provides the "missing link" in healthcare price transparency. While previous work, such as the [Texas 2036 Hospital Pricing Tool](https://texas2036.shinyapps.io/hospital-pricing/), has successfully mapped hospital-side charge data, this pipeline enables a **360-degree view** of the healthcare market by extracting the insurer-side negotiated rates.
+You can use the data to:
+*   Compare the rates hospitals say they negotiate with the rates insurers report.
+*   Find sharp regional differences in price ("price cliffs") across Texas for identical procedures.
+*   Study how insurance products (HMO vs. PPO) and health systems use their scale to influence pricing.
+*   Give legislators a baseline of negotiated rates for work on healthcare affordability and network adequacy.
 
-### Key Research Insights:
-*   **Insurer vs. Hospital Alignment:** Comparing the rates hospitals claim to negotiate with the rates insurers actually report.
-*   **Geographic Price Variation:** Identifying regional "price cliffs" across Texas for identical procedures.
-*   **Market Power Analysis:** Evaluating how different insurance products (HMO vs. PPO) and health systems leverage their scale to influence pricing.
-*   **Policy Evaluation:** Providing a baseline of real-world negotiated rates to inform legislative efforts regarding healthcare affordability and network adequacy.
+## Repository structure
 
-By utilizing a "Sieve-Based" strategy, this repository makes it possible for researchers to conduct high-fidelity analysis of "Big Data" sources that were previously inaccessible due to technical and infrastructure constraints.
-
-## 📁 Repository Structure
-
-The repository has been expanded with modular scripts for a full end-to-end workflow:
+The numbered scripts cover the workflow from finding the files to making the Stata dataset:
 
 | File | Description |
 | :--- | :--- |
 | **Workflow Scripts** | |
 | `00_build_tx_npi.py` | Filters the national NPPES registry for Texas-specific NPIs to reduce join overhead. |
 | `00a_fetch_nppes.py` | Downloads a monthly NPPES file from the CMS page. If the page lists more than one month, it takes the first file name in alphabetical order; use `--url` to choose another. |
-| `01_discover.py` | Modular URL discovery script (built to handle multiple providers). |
-| `02_extract.py` | Production-grade "Sieve" script for high-volume streaming extraction. |
+| `01_discover.py` | Finds the file URLs. Built to handle multiple providers. |
+| `02_extract.py` | The "sieve": streams each large file and extracts the rates for the codes on your list. |
 | `03_to_dta.py` | Converts extracted CSV data into Stata `.dta` format with standard labels. |
 | `04_run.py` | Downloads each file in an inventory made by `01_discover.py` and runs `02_extract.py` on it. |
 | **Legacy/Support** | |
@@ -44,13 +40,13 @@ The repository has been expanded with modular scripts for a full end-to-end work
 | `tic_common.py` | Shared utility functions (compression handling, schema paths). |
 | `build_dta.do` | Stata do-file for final data cleaning and harmonization. |
 | **Data & Docs** | |
-| `data_elements.xlsx` | The master schema defining variables (columns) for the committee. |
+| `data_elements.xlsx` | The master schema, which defines the variables (columns) for the committee. |
 | `data_elements_menu.csv`| Menu of data elements in the payer files, with a description and a rationale for each. |
 | `initialtest_extracted_rates.csv` | Placeholder output from the first prototype. Every rate in it is a made-up 150.00; do not use it as price data. |
 | `nextsteps_plan.md` | Strategic plan and committee discussion points. |
 | `originalask.md` | Technical background and project requirements. |
 
-## 🛠 Setup & Requirements
+## Setup and requirements
 
 The tools are written in Python 3 and optimized for macOS. To install the necessary libraries:
 
@@ -58,7 +54,7 @@ The tools are written in Python 3 and optimized for macOS. To install the necess
 python3 -m pip install ijson requests beautifulsoup4 pandas openpyxl --break-system-packages
 ```
 
-## 📖 Usage Instructions
+## Usage
 
 Two input files are not in the repository. Create them before you start, and run every command from the repository folder.
 
@@ -114,22 +110,22 @@ CPT,70551
    python3 03_to_dta.py --in data/staging/rates_long.csv --out data/dta/rates.dta
    ```
 
-## 🌐 Expanding to Other Providers
+## Adding other providers
 
-While current development focuses on **BCBS TX**, the pipeline is architected for full extensibility:
+Current development focuses on BCBS TX, but you can extend the pipeline to other carriers:
 
-*   **Schema Consistency:** All providers (UHC, Cigna, Aetna, etc.) are required to use the same CMS JSON schema. `02_extract.py` works on any file that follows the schema, but it skips provider lists that are held in separate files.
-*   **TOC Mapping:** Expansion requires identifying the central Table of Contents (TOC) URL for each carrier. 
+*   All providers (UHC, Cigna, Aetna, etc.) are required to use the same CMS JSON schema. `02_extract.py` works on any file that follows the schema, but it skips provider lists that are held in separate files.
+*   For each carrier, you need the URL of its central Table of Contents (TOC).
     *   *UHC:* `https://transparency-in-coverage.uhc.com/`
     *   *Anthem/Elevance:* `https://www.anthem.com/machine-readable-file/search/`
-*   **Discovery Layer:** To add a payer, add a JSON file for it in `config/payers/`.
+*   To add a payer, add a JSON file for it in `config/payers/`.
 
-## 📊 Data Integrity
-Each row carries the name of its source file (`source_file`) and any code modifiers (`billing_code_modifiers`). Most rates are dollar amounts, but some are percentages, so check `negotiated_type` before you compare them.
+## Checking the data
+Each row has the name of its source file (`source_file`) and any code modifiers (`billing_code_modifiers`). Most rates are dollar amounts, but some are percentages, so check `negotiated_type` before you compare them.
 
-## ✍️ Author
+## Author
 **Eric A. Booth**, Sr Researcher, Texas 2036  
 [eric.a.booth@gmail.com](mailto:eric.a.booth@gmail.com) | [www.texas2036.org](https://www.texas2036.org)
 
-## ⚖️ License
+## License
 Licensed under the MIT License. See `LICENSE` for details.
