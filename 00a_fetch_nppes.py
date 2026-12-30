@@ -11,6 +11,7 @@ Source page: https://download.cms.gov/nppes/NPI_Files.html
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import os
 import re
 import sys
@@ -34,6 +35,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     os.makedirs(args.dest, exist_ok=True)
 
+    def month(name):  # the page can list two months at once: take the newest
+        _, _, _, mon, year, *_ = name.replace(".zip", "").split("_")
+        return dt.datetime.strptime(f"{mon} {year}", "%B %Y")
+
     url = args.url
     if not url:
         html = requests.get(PAGE, headers=UA, timeout=60).text
@@ -41,7 +46,7 @@ def main(argv=None):
                  if "Weekly" not in c and "Deactivation" not in c]
         if not cands:
             sys.exit("could not find NPPES monthly zip on the download page")
-        url = BASE + sorted(set(cands))[0]
+        url = BASE + max(set(cands), key=month)
     log(f"NPPES zip: {url}")
 
     zpath = os.path.join(args.dest, os.path.basename(url))

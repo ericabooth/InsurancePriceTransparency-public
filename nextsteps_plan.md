@@ -1,3 +1,4 @@
+Planning notes from May 2026; the scripts named here were replaced.
 
 Following up on the request to dig into the Insurance Transparency (TiC) data parallel to our hospital pricing work. I’ve scoped out the technical feasibility and wanted to run a "Sieve-Based" extraction plan by you before we start a full download.
 
@@ -113,7 +114,7 @@ Live and valid URLs for BCBS TX that   can use to test the extraction script imm
    3. Run the Scout:
 
    1     python3
-     "<team drive>/4_Active Projects/Healthcare_Childcare/PriceTransparency/bcbs_url_discovery.py"
+     bcbs_url_discovery.py
    4. Feed the Scout into the Extractor: Once you have the discovered_mrf_urls.csv, we can update
       your tic_extractor.py to loop through that CSV and run the "sieve" on every URL
       automatically.
@@ -128,4 +129,4 @@ Live and valid URLs for BCBS TX that   can use to test the extraction script imm
   single file ever again!
 
 ---
-*Note: All documentation and plans are available in the project folder:* `.../4_Active Projects/Healthcare_Childcare/PriceTransparency/`
+*Note: All documentation and plans are available in the project folder:* this repository

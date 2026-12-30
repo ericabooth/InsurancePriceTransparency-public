@@ -12,6 +12,7 @@ Example
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 import pandas as pd
@@ -34,7 +35,7 @@ VAR_LABELS = {
     "service_codes": "Place-of-service code(s)",
     "billing_code_modifiers": "Code modifier(s)",
     "expiration_date": "Rate expiration (9999-12-31 = evergreen)",
-    "provider_group_id": "FK -> providers crosswalk",
+    "provider_group_id": "Provider group; join on source_file + provider_group_id",
 }
 
 
@@ -53,7 +54,9 @@ def main(argv=None):
     df.columns = [c.lower().replace(".", "_")[:32] for c in df.columns]
     labels = {k[:32]: v[:80] for k, v in VAR_LABELS.items() if k[:32] in df.columns}
 
-    df.to_stata(args.out, write_index=False, version=118,
+    long = [c for c in df.columns if df[c].dtype != float and df[c].str.len().max() > 2045]  # Stata's limit for str
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    df.to_stata(args.out, write_index=False, version=118, convert_strl=long,
                 data_label=args.label[:80], variable_labels=labels)
     print(f"WROTE {args.out}: {len(df):,} rows x {len(df.columns)} vars", file=sys.stderr)
     return 0

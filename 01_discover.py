@@ -36,7 +36,7 @@ import tic_common as tc
 NON_TX_PREFIX = re.compile(
     r"^(AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|"
     r"MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|PR|RI|SC|SD|TN|UT|VT|VA|VI|WA|"
-    r"WV|WI|WY)\b", re.I)
+    r"WV|WI|WY)\b")  # capitals only: with re.I, "In-Network ..." was read as Indiana
 
 
 def discover_aso(sess, route, eins=None, state_filter=None, max_employers=None,
@@ -124,7 +124,7 @@ def discover_fi(sess, route, network_re=None, exclude_re=None):
     dest = f"data/raw/{tc.filename_from_url(url)}"
     tc.download_to_disk(sess, url, dest)
     rows = []
-    with tc.open_maybe_gzip(dest) as f:
+    with tc.open_rates(dest) as f:
         for struct in ijson.items(f, "reporting_structure.item"):
             plans = struct.get("reporting_plans", []) or []
             market = ";".join(sorted({p.get("plan_market_type", "") for p in plans}))

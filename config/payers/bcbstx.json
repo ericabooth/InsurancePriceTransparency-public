@@ -1,0 +1,14 @@
+{
+  "payer_id": "bcbstx",
+  "routes": {
+    "aso": {
+      "filelist_url": "https://www.bcbstx.com/content/dam/bcbs/mrf/si-filelist.json",
+      "state_filter": ["TX"],
+      "record_map": {"ein": "ein", "name": "name", "toc_url": "url", "state": "state"}
+    },
+    "fully_insured": {
+      "landing_url": "https://www.bcbstx.com/member/machine-readable-files",
+      "index_url_regex": "https://app0004702110a5prdnc868\\.blob\\.core\\.windows\\.net/toc/\\d{4}-\\d{2}-\\d{2}_Blue-Cross-and-Blue-Shield-of-Texas_index\\.json"
+    }
+  }
+}

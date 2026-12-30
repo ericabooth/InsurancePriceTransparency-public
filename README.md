@@ -1,131 +1,131 @@
 # Texas Insurance Price Transparency (TiC) Data Pipeline
 
-These scripts find, download, and extract **Transparency in Coverage (TiC)** data for Texas. They turn multi-terabyte sets of machine-readable files (MRFs) from insurers into flat files that you can use for policy analysis in Stata.
+Federal rules require health insurers to post the prices they have negotiated with each provider, in monthly "machine-readable files". The files are public but hard to use: some are over 100 GB when unpacked, and every insurer posts them differently. These scripts find the files of 15 insurers that sell in Texas, download them, and keep the procedures and providers you choose in two tables for Python, R or Stata.
 
-## Overview
+## Quick start
 
-The CMS Transparency in Coverage Final Rule requires insurance carriers (BCBS, UHC, etc.) to publish monthly "Machine Readable Files" with negotiated rates for every procedure and provider. The files are often 100GB+ per JSON, too large for a standard workflow that downloads everything and then processes it.
-
-The pipeline works in three steps:
-1. It finds the URLs for specific employers or plans from their EINs or from Table of Contents (TOC) indices.
-2. It downloads the files one at a time, reads each as a stream so that memory use stays low, and deletes it after extraction.
-3. It keeps only the CPT/HCPCS codes on a list that you supply. This filter is the "sieve" in the file descriptions below.
-
-## Research uses
-
-Previous work, such as the [Texas 2036 Hospital Pricing Tool](https://texas2036.shinyapps.io/hospital-pricing/), has mapped hospital-side charge data. This pipeline adds the insurer-side negotiated rates, so you can study both sides of the market. Because it filters the files as it reads them, researchers can analyze data that technical and infrastructure limits had made inaccessible.
-
-You can use the data to:
-*   Compare the rates hospitals say they negotiate with the rates insurers report.
-*   Find sharp regional differences in price ("price cliffs") across Texas for identical procedures.
-*   Study how insurance products (HMO vs. PPO) and health systems use their scale to influence pricing.
-*   Give legislators a baseline of negotiated rates for work on healthcare affordability and network adequacy.
-
-## Repository structure
-
-The numbered scripts cover the workflow from finding the files to making the Stata dataset:
-
-| File | Description |
-| :--- | :--- |
-| **Workflow Scripts** | |
-| `00_build_tx_npi.py` | Filters the national NPPES registry for Texas-specific NPIs to reduce join overhead. |
-| `00a_fetch_nppes.py` | Downloads a monthly NPPES file from the CMS page. If the page lists more than one month, it takes the first file name in alphabetical order; use `--url` to choose another. |
-| `01_discover.py` | Finds the file URLs. Built to handle multiple providers. |
-| `02_extract.py` | The "sieve": streams each large file and extracts the rates for the codes on your list. |
-| `03_to_dta.py` | Converts extracted CSV data into Stata `.dta` format with standard labels. |
-| `04_run.py` | Downloads each file in an inventory made by `01_discover.py` and runs `02_extract.py` on it. |
-| **Legacy/Support** | |
-| `bcbs_url_discovery.py`| Early tool for finding BCBS TX links by EIN. Kept for reference; it needs the team's shared drive. |
-| `tic_extractor.py` | First prototype of the extraction. Kept for reference; it needs the team's shared drive, and every rate it writes is a made-up 150.00. |
-| `tic_common.py` | Shared utility functions (compression handling, schema paths). |
-| `build_dta.do` | Stata do-file for final data cleaning and harmonization. |
-| **Data & Docs** | |
-| `data_elements.xlsx` | The master schema, which defines the variables (columns) for the committee. |
-| `data_elements_menu.csv`| Menu of data elements in the payer files, with a description and a rationale for each. |
-| `initialtest_extracted_rates.csv` | Placeholder output from the first prototype. Every rate in it is a made-up 150.00; do not use it as price data. |
-| `nextsteps_plan.md` | Strategic plan and committee discussion points. |
-| `originalask.md` | Technical background and project requirements. |
-
-## Setup and requirements
-
-The tools are written in Python 3 and optimized for macOS. To install the necessary libraries:
+You need Python 3.10 or later. Run every command from the repository folder.
 
 ```bash
-python3 -m pip install ijson requests beautifulsoup4 pandas openpyxl --break-system-packages
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
 ```
 
-## Usage
+Try the pipeline on Harbor Health, a small insurer with one 12 MB file:
 
-Two input files are not in the repository. Create them before you start, and run every command from the repository folder.
-
-`config/target_codes.csv` lists the procedure codes to keep, with these two columns:
-
-```text
-billing_code_type,billing_code
-CPT,99213
-CPT,70551
+```bash
+python 01b_discover_texas.py --payer harbor --month 2026-12 --out data/staging/harbor.csv
+python 04_run.py --inventory data/staging/harbor.csv --codes config/target_codes.csv --out-dir data/staging/harbor
 ```
 
-`config/payers/bcbstx.json` describes the payer. `filelist_url` is the address of the payer's list of employers (`si-filelist.json` for BCBS TX), and `record_map` gives the names that list uses for its fields:
+Use the current month; the vendor may remove older indexes. The results are in `data/staging/harbor/`.
 
-```json
-{
-  "payer_id": "bcbstx",
-  "routes": {
-    "aso": {
-      "filelist_url": "https://...",
-      "state_filter": ["TX"],
-      "record_map": {"ein": "ein", "name": "name", "toc_url": "url", "state": "state"}
-    }
-  }
-}
-```
+## Steps
 
-1. **List the Texas providers.** The NPPES download is about 1 GB, and about 9 GB after it is unzipped.
+1. **List the Texas providers** (once a quarter). The download is about 1 GB, and about 9 GB unpacked. Without this list, step 3 keeps every provider in the file, in any state.
 
    ```bash
-   CSV=$(python3 00a_fetch_nppes.py --dest scratch/nppes)
-   python3 00_build_tx_npi.py --nppes "$CSV" --out config/npi_tx_xwalk.csv
+   CSV=$(python 00a_fetch_nppes.py --dest scratch/nppes)
+   python 00_build_tx_npi.py --nppes "$CSV" --out config/npi_tx_xwalk.csv
    ```
 
-2. **Find the files.** Replace the numbers after `--eins` with the employers you want.
+2. **Find the files.** This reads only the insurer's index. `--payer all` lists every insurer below.
 
    ```bash
-   python3 01_discover.py --config config/payers/bcbstx.json --route aso \
-       --eins 123456789,987654321 --out data/staging/bcbstx_inventory.csv
+   python 01b_discover_texas.py --payer curative --month 2026-12 --out data/staging/curative_2026-12.csv
    ```
 
-3. **Download the files and extract the rates.** This step writes `data/staging/rates_long.csv` and `data/staging/providers.csv`.
+   For the plans of particular employers at Blue Cross and Blue Shield of Texas, use their tax IDs (EINs):
 
    ```bash
-   python3 04_run.py --inventory data/staging/bcbstx_inventory.csv \
-       --codes config/target_codes.csv --providers-filter config/npi_tx_xwalk.csv \
-       --out-dir data/staging
+   python 01_discover.py --config config/payers/bcbstx.json --route aso --tx-only \
+       --eins 123456789,987654321 --out data/staging/bcbstx_employers.csv
    ```
 
-4. **Make the Stata file.** To do this step in Stata, run `build_dta.do` instead; it also saves the provider crosswalk.
+3. **Download the files and extract the prices.** List the procedure codes you want in `config/target_codes.csv`. Start with `--limit 1`: some insurers post files of many gigabytes.
 
    ```bash
-   mkdir -p data/dta
-   python3 03_to_dta.py --in data/staging/rates_long.csv --out data/dta/rates.dta
+   python 04_run.py --inventory data/staging/curative_2026-12.csv --codes config/target_codes.csv \
+       --providers-filter config/npi_tx_xwalk.csv --out-dir data/staging/curative
    ```
 
-## Adding other providers
+4. **Make a Stata file** (optional), or run `build_dta.do` in Stata.
 
-Current development focuses on BCBS TX, but you can extend the pipeline to other carriers:
+   ```bash
+   python 03_to_dta.py --in data/staging/curative/rates_long.csv --out data/dta/curative_rates.dta
+   ```
 
-*   All providers (UHC, Cigna, Aetna, etc.) are required to use the same CMS JSON schema. `02_extract.py` works on any file that follows the schema, but it skips provider lists that are held in separate files.
-*   For each carrier, you need the URL of its central Table of Contents (TOC).
-    *   *UHC:* `https://transparency-in-coverage.uhc.com/`
-    *   *Anthem/Elevance:* `https://www.anthem.com/machine-readable-file/search/`
-*   To add a payer, add a JSON file for it in `config/payers/`.
+5. **Look for files the index leaves out** (optional). Some insurers keep files online that their index does not list.
 
-## Checking the data
-Each row has the name of its source file (`source_file`) and any code modifiers (`billing_code_modifiers`). Most rates are dollar amounts, but some are percentages, so check `negotiated_type` before you compare them.
+   ```bash
+   python 05_find_missed.py --inventory data/staging/curative_2026-12.csv --month 2026-10
+   ```
+
+## Results
+
+| File | One row per |
+| :--- | :--- |
+| `rates_long.csv` | procedure code, provider group and price |
+| `providers.csv` | provider group and provider (NPI), with the group's tax ID |
+| `files.csv` | downloaded file, with its size, checksum, number of rows and any error |
+
+Before you compare prices:
+
+* Join the first two tables on `source_file` **and** `provider_group_id`. Insurers reuse the same group numbers in different files.
+* Check `negotiated_type`. Some values are percentages or daily rates, not dollar amounts for a service.
+* Compare like with like: `billing_class` (professional or institutional), `setting`, `service_codes` (place of service) and `billing_code_modifiers` all change the price.
+* A listed price does not mean the provider performs that service. Many files list prices for services a provider never bills.
+
+## Insurers
+
+Checked in December 2026. Sites change, so expect to repair an address now and then.
+
+| `--payer` | Insurer | What to know |
+| :--- | :--- | :--- |
+| `aetna` | Aetna | Posted on the 5th. Months back to September 2025 were still online. |
+| `ambetter` | Ambetter (Superior HealthPlan) | One file for Texas. |
+| `bcbstx` | Blue Cross and Blue Shield of Texas | The day of posting changes, often around the 20th. The website's own link can lag a month, so this script looks for the newest index. |
+| `bsw` | Baylor Scott & White Health Plan | 7-Zip files. |
+| `christus` | CHRISTUS Health Plan | Folder listing. |
+| `cigna` | Cigna | Links expire, so download right after step 2. Only networks named for Texas places are taken; national networks also hold Texas providers. |
+| `curative` | Curative, an employer health plan based in Austin | Older files stay online under dated names. |
+| `harbor` | Harbor Health | One file, reused all year. UTF-16 text. |
+| `integon` | Allstate Benefits (Integon) | The files carry the network's name, Healthcare Highways. Some months the posted file is empty. |
+| `moda` | Moda Health | Some text is not valid UTF-8; `04_run.py` repairs it. |
+| `molina` | Molina Healthcare | The index has an irregular date in its name. |
+| `oscar` | Oscar | About 150 files; most are out-of-network files listed as in-network, and give no prices here. Zip files that hold several files are not read. |
+| `sendero` | Sendero Health Plans | The index gives links that browsers cannot open; the script uses the working address. One set of files, reused all year. |
+| `uhc` | UnitedHealthcare | Files of UnitedHealthcare of Texas only. |
+| `wellpoint` | Wellpoint (Elevance) | Three files for Texas. |
+
+Drug prices are in separate files that these scripts do not read. Files of UMR, which runs employer plans for UnitedHealthcare, are left out because they are very large and mostly copies of one another.
+
+To add an insurer, write a function in `01b_discover_texas.py` that returns its files, and add it to `PAYERS`. The federal file layout is the same for everyone: [CMS price transparency guide](https://github.com/CMSgov/price-transparency-guide).
+
+## Files in this repository
+
+| File | Purpose |
+| :--- | :--- |
+| `00a_fetch_nppes.py`, `00_build_tx_npi.py` | Download the national provider registry and keep the Texas providers |
+| `01_discover.py` | Files of particular BCBSTX employers |
+| `01b_discover_texas.py` | Files of 15 Texas insurers |
+| `02_extract.py` | Reads one file (JSON, gzip, zip, 7-Zip, UTF-8 or UTF-16) |
+| `03_to_dta.py`, `build_dta.do` | Make Stata files |
+| `04_run.py` | Downloads and extracts every file in an inventory |
+| `05_find_missed.py` | Looks for files an index leaves out |
+| `tic_common.py` | Shared functions |
+| `tests/` | Tests on small made-up files; no network needed |
+| `data_elements.xlsx`, `data_elements_menu.csv` | Description of the fields in the insurers' files |
+| `nextsteps_plan.md`, `originalask.md` | Early planning notes from May 2026 |
+
+7-Zip files need `bsdtar`, which macOS includes. On Debian or Ubuntu, install `libarchive-tools`.
 
 ## Author
-**Eric A. Booth**, Sr Researcher, Texas 2036  
+
+**Eric A. Booth**, Sr Researcher, Texas 2036
 [eric.a.booth@gmail.com](mailto:eric.a.booth@gmail.com) | [www.texas2036.org](https://www.texas2036.org)
 
 ## License
-Licensed under the MIT License. See `LICENSE` for details.
+
+MIT. See `LICENSE`.

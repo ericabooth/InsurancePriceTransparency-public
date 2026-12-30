@@ -1,247 +1,185 @@
 #!/usr/bin/env python3
-"""STAGE 2 — EXTRACT (stream + filter + flatten).
+"""STAGE 2: read one in-network rate file and keep the codes and Texas providers you asked for.
 
-Reads ONE in-network rate file (local .json or .json.gz) and emits two narrow,
-long-format tables suitable for Stata:
-
-  rates_long.csv : one row per (billing_code x provider_group x negotiated_price)
-  providers.csv  : crosswalk, one row per (provider_group_id x npi) with TIN info
-
-Keeping NPIs in a separate normalized crosswalk avoids Stata's 2045-char string
-limit and keeps the rates table narrow. Merge on provider_group_id in Stata.
-
-The parse is streamed with ijson so a 100+GB uncompressed file never lands in RAM.
-Filtering happens in cheap-to-expensive order: billing_code first, then provider.
-
-Handles all three provider-linkage patterns seen in the wild:
-  (a) schema 2.x internal  : root provider_references[] {provider_group_id, provider_groups[]}
-  (b) legacy inline        : negotiated_rates[].provider_groups[]  (no id)
-  (c) legacy external file  : provider_references[].location URL (warned; resolve separately)
-
-Example
-  python3 02_extract.py --in data/raw/sample_innetwork.json \
-      --codes config/target_codes.csv --providers-filter config/target_providers.csv \
+  python3 02_extract.py --in file.json.gz --codes config/target_codes.csv --providers-filter config/npi_tx_xwalk.csv \
       --out-rates data/staging/rates_long.csv --out-providers data/staging/providers.csv
+
+rates_long.csv  one row per code x provider group x price
+providers.csv   one row per provider group x NPI (npi is blank when a group was kept for its tax ID alone)
+
+Join the two on source_file AND provider_group_id: insurers reuse the same group numbers in different files.
+The file is read as a stream, so memory use stays low at any file size. Without --codes, every code is kept.
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import json
+import os
 import sys
 
 import ijson
 
 import tic_common as tc
 
-RATE_COLS = [
-    "source_file", "reporting_entity_name", "reporting_entity_type",
-    "schema_version", "last_updated_on",
-    "billing_code_type", "billing_code_type_version", "billing_code",
-    "name", "negotiation_arrangement",
-    "negotiated_type", "negotiated_rate", "billing_class", "setting",
-    "service_codes", "billing_code_modifiers", "expiration_date",
-    "provider_group_id",
-]
-PROV_COLS = [
-    "source_file", "provider_group_id", "npi", "tin_type", "tin_value",
-    "business_name", "network_names",
-]
+RATE_COLS = ["source_file", "reporting_entity_name", "reporting_entity_type", "schema_version", "last_updated_on",
+             "billing_code_type", "billing_code_type_version", "billing_code", "name", "negotiation_arrangement",
+             "negotiated_type", "negotiated_rate", "billing_class", "setting", "service_codes", "billing_code_modifiers",
+             "expiration_date", "provider_group_id"]
+PROV_COLS = ["source_file", "provider_group_id", "npi", "tin_type", "tin_value", "business_name", "network_names"]
 
 
-def load_code_set(path):
-    """Return a set of (billing_code_type_upper, billing_code) and a code-only set."""
-    pairs, codes_only = set(), set()
-    with open(path, newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
-            code = str(row.get("billing_code", "")).strip()
-            ctype = str(row.get("billing_code_type", "")).strip().upper()
-            if not code:
-                continue
-            codes_only.add(code)
-            pairs.add((ctype, code))
-    return pairs, codes_only
+def code_key(ctype, code):
+    """CPT and HCPCS count as one type (Oscar and Molina swap the labels); DRGs match with or without a leading zero."""
+    ctype, code = str(ctype or "").strip().upper(), str(code or "").strip().upper()
+    if ctype in ("CPT", "HCPCS"):
+        ctype = "CPT/HCPCS"
+    return ctype, code.lstrip("0") if "DRG" in ctype else code
 
 
-def load_provider_filter(path):
-    """Return (npi_set, tin_set) or (None, None) if no data rows (=> keep all)."""
+def load_codes(path):
+    """Set of (type, code), or None to keep every code. A blank type matches any type."""
     if not path:
-        return None, None
+        return None
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        keys = {code_key(r.get("billing_code_type"), r["billing_code"]) for r in csv.DictReader(fh) if r["billing_code"].strip()}
+    if not keys:
+        raise SystemExit(f"{path} lists no codes")
+    return keys
+
+
+def load_providers(path):
+    """(NPIs, tax IDs) to keep, or None to keep every provider."""
+    if not path:
+        return None
     npis, tins = set(), set()
-    with open(path, newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(r for r in fh if not r.lstrip().startswith("#")):
-            npi = str(row.get("npi", "")).strip()
-            tin = str(row.get("tin_value", "")).strip()
-            if npi:
-                npis.add(npi)
-            if tin:
-                tins.add(tin.replace("-", ""))
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        for r in csv.DictReader(x for x in fh if not x.lstrip().startswith("#")):
+            npis.add(str(r.get("npi") or "").strip())
+            tins.add(str(r.get("tin_value") or "").replace("-", "").strip())
+    npis.discard("")
+    tins.discard("")
     if not npis and not tins:
-        return None, None
-    return (npis or None), (tins or None)
+        raise SystemExit(f"{path} lists no providers")  # keeping everyone by accident would be worse than stopping
+    return npis, tins
 
 
-def build_provider_map(path, prov_writer, source_file, npi_filter, tin_filter):
-    """First pass: stream root provider_references[] -> {gid: keep_bool} and write crosswalk.
+class Providers:
+    """Decides which provider groups to keep and writes each kept group once."""
 
-    Returns the set of provider_group_ids that pass the provider filter (or None
-    meaning "no provider filter, keep all gids").
-    """
-    keep_gids = set()
-    any_ref = False
-    with tc.open_maybe_gzip(path) as f:
-        for ref in ijson.items(f, "provider_references.item"):
-            any_ref = True
-            gid = ref.get("provider_group_id")
-            if "location" in ref and not ref.get("provider_groups"):
-                tc.log(f"   !! provider_group_id {gid} uses external 'location' file "
-                       "(legacy) — resolve separately; skipped in this pass.")
-                continue
-            nets = ";".join(ref.get("network_name", []) or [])
-            no_filter = (npi_filter is None and tin_filter is None)
-            gid_keep = no_filter
-            for grp in ref.get("provider_groups", []) or []:
-                tin = grp.get("tin", {}) or {}
-                tin_val = str(tin.get("value", "")).replace("-", "")
-                npis = [str(n) for n in (grp.get("npi", []) or [])]
-                tin_match = bool(tin_filter) and tin_val in tin_filter
-                # Decide which NPIs to KEEP. With a Texas NPI filter active, keep only
-                # the matching (Texas) NPIs and drop "0" (TIN-only, unresolvable to a state).
-                if no_filter:
-                    keep_npis = npis
-                elif tin_match:
-                    keep_npis = [n for n in npis if n != "0"]
-                else:
-                    keep_npis = [n for n in npis if npi_filter and n in npi_filter]
-                if keep_npis or tin_match:
-                    gid_keep = True
-                for npi_s in keep_npis:
-                    prov_writer.writerow([source_file, gid, npi_s,
-                                          tin.get("type", ""), tin.get("value", ""),
-                                          tin.get("business_name", ""), nets])
-            if gid_keep:
-                keep_gids.add(gid)
-    if not any_ref:
-        tc.log("   (no root provider_references[] — expecting inline provider_groups)")
-        return None  # signal: resolve providers inline during rate pass
-    if npi_filter is None and tin_filter is None:
-        return None  # keep all
-    tc.log(f"   provider filter keeps {len(keep_gids)} provider groups")
-    return keep_gids
+    def __init__(self, writer, source, keep):
+        self.w, self.source, self.keep, self.inline = writer, source, keep, {}
+
+    def add(self, gid, groups, network=""):
+        kept = False
+        for g in groups or []:
+            tin = g.get("tin") or {}
+            tin = (tin[0] if tin else {}) if isinstance(tin, list) else tin  # early 2023 files: a list of one
+            npis = [str(n) for n in g.get("npi") or g.get("NPI") or []]
+            by_tin = False
+            if self.keep:
+                by_tin = str(tin.get("value", "")).replace("-", "") in self.keep[1]
+                npis = [n for n in npis if n != "0"] if by_tin else [n for n in npis if n in self.keep[0]]
+            for n in npis or ([""] if by_tin or not self.keep else []):
+                self.w.writerow([self.source, gid, n, tin.get("type", ""), tin.get("value", ""), tin.get("business_name", ""), network])
+                kept = True
+        return kept
+
+    def add_inline(self, groups):
+        """Groups written next to the price have no number: give each distinct one its own."""
+        key = json.dumps(groups, sort_keys=True, default=str)
+        if key not in self.inline:
+            gid = f"inline-{len(self.inline) + 1}"
+            self.inline[key] = gid if self.add(gid, groups) else None
+        return self.inline[key]
 
 
-def read_header(path):
-    """Cheaply grab the top-level identifier scalars, stopping as soon as the
-    first big array begins so we never stream the whole file just for the header."""
-    wanted = {"reporting_entity_name", "reporting_entity_type", "version", "last_updated_on"}
-    fields = {}
-    with tc.open_maybe_gzip(path) as f:
-        for prefix, event, value in ijson.parse(f):
-            if prefix in wanted and event in ("string", "number"):
-                fields[prefix] = value
-            if prefix in ("in_network", "provider_references") and event == "start_array":
-                break
-    return fields
+def joined(v):
+    return ";".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v or "")
 
 
-def extract(in_path, codes_pairs, codes_only, rate_writer, prov_writer,
-            keep_gids, npi_filter, tin_filter, source_file):
-    n_seen = n_kept = n_rows = 0
-    header = read_header(in_path)  # captured top-level identifiers
-    with tc.open_maybe_gzip(in_path) as f:
-        # Pull a few top-level scalars first (they precede in_network in well-formed files;
-        # if absent we just emit blanks).
-        for obj in ijson.items(f, "in_network.item"):
-            n_seen += 1
-            ctype = str(obj.get("billing_code_type", "")).upper()
-            code = str(obj.get("billing_code", ""))
-            if codes_only and code not in codes_only:
-                continue
-            if codes_pairs and (ctype, code) not in codes_pairs:
-                # code present under a different code type; skip unless code-only matched intentionally
-                pass
-            n_kept += 1
-            base = [source_file, header.get("reporting_entity_name", ""),
-                    header.get("reporting_entity_type", ""),
-                    header.get("version", ""), header.get("last_updated_on", ""),
-                    ctype, obj.get("billing_code_type_version", ""), code,
-                    obj.get("name", ""), obj.get("negotiation_arrangement", "")]
-            for nr in obj.get("negotiated_rates", []) or []:
-                gids = list(nr.get("provider_references", []) or [])
-                inline = nr.get("provider_groups")  # legacy inline form
-                for price in nr.get("negotiated_prices", []) or []:
-                    row_tail = [
-                        price.get("negotiated_type", ""), price.get("negotiated_rate", ""),
-                        price.get("billing_class", ""), price.get("setting", ""),
-                        ";".join(str(s) for s in price.get("service_code", []) or []),
-                        ";".join(str(s) for s in price.get("billing_code_modifier", []) or []),
-                        price.get("expiration_date", ""),
-                    ]
-                    if gids:
-                        for gid in gids:
-                            if keep_gids is not None and gid not in keep_gids:
-                                continue
-                            rate_writer.writerow(base + row_tail + [gid])
-                            n_rows += 1
-                    elif inline:
-                        # legacy: providers embedded; write crosswalk on the fly with a synthetic gid
-                        for grp in inline:
-                            tin = grp.get("tin", {}) or {}
-                            tin_val = str(tin.get("value", "")).replace("-", "")
-                            npis = [str(n) for n in (grp.get("npi", []) or [])]
-                            no_filter = (npi_filter is None and tin_filter is None)
-                            tin_match = bool(tin_filter) and tin_val in tin_filter
-                            if no_filter:
-                                keep_npis = npis
-                            elif tin_match:
-                                keep_npis = [n for n in npis if n != "0"]
-                            else:
-                                keep_npis = [n for n in npis if npi_filter and n in npi_filter]
-                            if not (keep_npis or tin_match):
-                                continue
-                            syn_gid = f"inline:{code}:{tin_val or 'na'}"
-                            for npi_s in keep_npis:
-                                prov_writer.writerow([source_file, syn_gid, npi_s,
-                                                      tin.get("type", ""), tin.get("value", ""),
-                                                      tin.get("business_name", ""), ""])
-                            rate_writer.writerow(base + row_tail + [syn_gid])
-                            n_rows += 1
-    tc.log(f"   in_network records: {n_seen} seen, {n_kept} matched codes -> {n_rows} rate rows")
-    return n_rows
+def outside_groups(location):
+    """Some files keep their provider lists in separate small files."""
+    if location.startswith("http"):
+        j = tc.get_json(tc.session(), location)
+    else:
+        with open(location, encoding="utf-8-sig") as fh:
+            j = json.load(fh)
+    return j.get("provider_groups") or []
+
+
+def header(path, repair):
+    want, got = {"reporting_entity_name", "reporting_entity_type", "version", "last_updated_on"}, {}
+    f = tc.open_rates(path, repair)
+    for prefix, event, value in ijson.parse(f):
+        if prefix in want and event in ("string", "number"):
+            got[prefix] = value
+        if event == "start_array" and prefix in ("in_network", "provider_references"):
+            break
+    f.close()
+    return got
+
+
+def extract(path, codes, keep, rates, provs, source, repair=False):
+    """Two passes: provider groups first, because some insurers write them after the prices. Returns counts."""
+    P, kept, n = Providers(provs, source, keep), set(), dict(items=0, items_kept=0, rows=0, groups=0)
+    f = tc.open_rates(path, repair)
+    for ref in ijson.items(f, "provider_references.item"):
+        n["groups"] += 1
+        groups = ref.get("provider_groups")
+        if not groups and ref.get("location"):
+            groups = outside_groups(ref["location"])
+        if P.add(str(ref["provider_group_id"]), groups, joined(ref.get("network_name"))):
+            kept.add(str(ref["provider_group_id"]))
+    f.close()
+    h = header(path, repair)
+    if not h:
+        raise SystemExit("this is not a rate file: it does not name the insurer, a date or a version")
+    top = [source, h.get("reporting_entity_name", ""), h.get("reporting_entity_type", ""), h.get("version", ""), h.get("last_updated_on", "")]
+    f = tc.open_rates(path, repair)
+    for it in ijson.items(f, "in_network.item"):
+        n["items"] += 1
+        ctype, code = it.get("billing_code_type", ""), str(it.get("billing_code", ""))
+        k = code_key(ctype, code)
+        if codes is not None and k not in codes and ("", k[1]) not in codes:
+            continue
+        n["items_kept"] += 1
+        base = top + [ctype, it.get("billing_code_type_version", ""), code, it.get("name", ""), it.get("negotiation_arrangement", "")]
+        for nr in it.get("negotiated_rates") or []:
+            gids = [g for g in map(str, nr.get("provider_references") or []) if g in kept]
+            if nr.get("provider_groups"):
+                g = P.add_inline(nr["provider_groups"])
+                gids += [g] if g else []
+            for p in nr.get("negotiated_prices") or []:
+                tail = [p.get("negotiated_type", ""), p.get("negotiated_rate", ""), p.get("billing_class", ""), p.get("setting", ""),
+                        joined(p.get("service_code")), joined(p.get("billing_code_modifier")), p.get("expiration_date", "")]
+                for g in gids:
+                    rates.writerow(base + tail + [g])
+                n["rows"] += len(gids)
+    f.close()
+    return n
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="TiC in-network extractor")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--in", dest="inp", required=True)
-    ap.add_argument("--codes", required=True)
+    ap.add_argument("--codes", default="")
     ap.add_argument("--providers-filter", default="")
     ap.add_argument("--out-rates", default="data/staging/rates_long.csv")
     ap.add_argument("--out-providers", default="data/staging/providers.csv")
-    args = ap.parse_args(argv)
-
-    codes_pairs, codes_only = load_code_set(args.codes)
-    npi_filter, tin_filter = load_provider_filter(args.providers_filter)
-    source_file = tc.filename_from_url(args.inp)
-    tc.log(f"codes: {len(codes_only)} | provider filter: "
-           f"{'NONE (keep all)' if npi_filter is None and tin_filter is None else 'ACTIVE'}")
-
-    import os
-    for p in (args.out_rates, args.out_providers):
+    ap.add_argument("--repair-text", action="store_true", help="read bytes that are not valid UTF-8 as Windows-1252")
+    a = ap.parse_args(argv)
+    codes, keep = load_codes(a.codes), load_providers(a.providers_filter)
+    for p in (a.out_rates, a.out_providers):
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-
-    with open(args.out_providers, "w", newline="", encoding="utf-8") as pf:
-        prov_writer = csv.writer(pf)
-        prov_writer.writerow(PROV_COLS)
-        tc.log("pass 1/2: provider references")
-        keep_gids = build_provider_map(args.inp, prov_writer, source_file,
-                                       npi_filter, tin_filter)
-        with open(args.out_rates, "w", newline="", encoding="utf-8") as rf:
-            rate_writer = csv.writer(rf)
-            rate_writer.writerow(RATE_COLS)
-            tc.log("pass 2/2: in_network rates")
-            extract(args.inp, codes_pairs, codes_only, rate_writer, prov_writer,
-                    keep_gids, npi_filter, tin_filter, source_file)
-
-    tc.log(f"\nWROTE {args.out_rates} and {args.out_providers}")
+    with open(a.out_providers, "w", newline="", encoding="utf-8") as pf, open(a.out_rates, "w", newline="", encoding="utf-8") as rf:
+        pw, rw = csv.writer(pf), csv.writer(rf)
+        pw.writerow(PROV_COLS)
+        rw.writerow(RATE_COLS)
+        n = extract(a.inp, codes, keep, rw, pw, tc.filename_from_url(a.inp), a.repair_text)
+    tc.log(f"  {n['items']:,} codes in the file, {n['items_kept']:,} kept; {n['rows']:,} price rows")
+    if not n["items"]:
+        tc.log("  NOTE: no in-network prices in this file (some insurers list out-of-network files as in-network)")
     return 0
 
 
