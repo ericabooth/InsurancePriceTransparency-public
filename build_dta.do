@@ -32,7 +32,7 @@ save "`out'/providers.dta", replace
 
 * ---- example merge: attach NPIs to rates ---------------------------------
 * use "`out'/rates_long.dta", clear
-* joinby provider_group_id using "`out'/providers.dta"   // many-to-many on gid
+* joinby source_file provider_group_id using "`out'/providers.dta"   // group numbers repeat across files
 * note: rates x providers is intentionally a 1-to-many fan-out; keep separate
 *       unless you need provider-level rows, to control .dta size.
 
